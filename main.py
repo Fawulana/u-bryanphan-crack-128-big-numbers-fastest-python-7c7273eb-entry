@@ -26,6 +26,15 @@ Method, in the order each number meets it:
    screened in stages of doubling block size and the survivors are
    regrouped (their sequence values recombined by CRT) so that hard
    numbers keep sharing packed arithmetic instead of finishing alone.
+5. Between the early screening stages and the long rho stages, the
+   survivors get one packed Pollard p-1 pass: 2 raised to lcm(1..1000),
+   then to lcm(1..3000), modulo the lcm of each group of four, with a
+   gcd after each exponent.  For a prime factor near 2^31, p-1 is
+   3000-smooth often enough that this C-level powmod work (a few wide
+   exponentiations instead of thousands of Python-level rho steps)
+   removes a useful share of the hardest numbers before rho resumes.
+   Numbers it cannot split, including any where both factors divide
+   the gcd at once, simply continue into the rho stages unchanged.
 
 Everything is deterministic: fixed polynomial, fixed start, fixed order.
 """
@@ -33,23 +42,48 @@ Everything is deterministic: fixed polynomial, fixed start, fixed order.
 import os
 from math import gcd, isqrt
 
-# Primes below 1000 by sieve (cheaper at startup than a literal table),
-# and their product (the primorial) for one-gcd small-factor stripping.
-_sieve = bytearray(b"\x01") * 1000
+# Primes below 3000 by sieve (cheaper at startup than a literal table).
+# Those below 1000 give the primorial for one-gcd small-factor stripping;
+# all of them give the p-1 exponents below.
+_sieve = bytearray(b"\x01") * 3000
 _sieve[0:2] = b"\x00\x00"
-for _i in range(2, 32):
+for _i in range(2, 55):
     if _sieve[_i]:
         _sieve[_i * _i :: _i] = bytes(len(_sieve[_i * _i :: _i]))
-PRIMES = [i for i in range(2, 1000) if _sieve[i]]
+_ALL_PRIMES = [i for i in range(2, 3000) if _sieve[i]]
+PRIMES = [p for p in _ALL_PRIMES if p < 1000]
 PRIMORIAL = 1
 for _p in PRIMES:
     PRIMORIAL *= _p
 
+
+def _lcm_exponent(bound):
+    """lcm(1..bound): the product of the prime powers p^e <= bound."""
+    exponent = 1
+    for p in _ALL_PRIMES:
+        if p > bound:
+            break
+        q = p
+        while q * p <= bound:
+            q *= p
+        exponent *= q
+    return exponent
+
+
+# Pollard p-1 stage exponents: first lcm(1..1000), then the multiplier
+# that extends it to lcm(1..3000), so the second powmod only pays for
+# the extra smoothness bound.
+_PM1_FIRST = _lcm_exponent(1000)
+PM1_EXPONENTS = (_PM1_FIRST, _lcm_exponent(3000) // _PM1_FIRST)
+
 # Quadratic residues mod 64, to skip most square-root tests in Fermat search.
 SQUARES64 = {(i * i) & 63 for i in range(64)}
 
-# Brent block-size caps for the screening stages; 0 means "run to the end".
-STAGES = (128, 512, 2048, 8192, 0)
+# Brent block-size caps for the rho screening stages before and after the
+# p-1 pass; 0 means "run to the end".  Regrouping between caps keeps the
+# surviving hard numbers packed together.
+PRE_STAGES = (128, 512)
+POST_STAGES = (2048, 8192, 0)
 
 
 def is_prime(n):
@@ -300,13 +334,11 @@ def run_group(items, cap, done):
     return active
 
 
-def solve_pool(pool, stack):
-    """Split every composite in pool, pushing the two halves of each split
-    onto stack for classification.  Screening stages regroup survivors so
-    the hardest numbers stay packed together."""
-    pool.sort(key=lambda t: -t[0].bit_length())
-    remaining = pool
-    for cap in STAGES:
+def rho_stages(remaining, caps, stack):
+    """Run packed Brent rho through the given block-size caps, pushing
+    the two halves of each split onto stack.  Survivors are regrouped
+    between caps so the hardest numbers stay packed together."""
+    for cap in caps:
         if not remaining:
             break
         done = []
@@ -319,6 +351,62 @@ def solve_pool(pool, stack):
             stack.append((d, it[1], True))
             stack.append((it[0] // d, it[1], True))
         remaining = nxt
+    return remaining
+
+
+def pm1_stage(items, stack):
+    """One packed Pollard p-1 pass over the rho-screening survivors.
+
+    Groups of four share a modulus (their lcm), so each exponentiation
+    is a single wide C-level powmod; a gcd after each exponent reveals
+    every component whose prime factor p has p-1 dividing the exponent.
+    Split halves go onto stack; everything else, including a number
+    whose whole value divides the gcd (both factors hit at once), is
+    returned untouched for the remaining rho stages."""
+    survivors = []
+    for i in range(0, len(items), 4):
+        active = items[i:i + 4]
+        mod = 1
+        for it in active:
+            mod = mod // gcd(mod, it[0]) * it[0]
+        a = 2
+        for exponent in PM1_EXPONENTS:
+            if not active:
+                break
+            a = pow(a, exponent, mod)
+            g = gcd(a - 1, mod)
+            if g == 1:
+                continue
+            nxt = []
+            for it in active:
+                gi = gcd(it[0], g)
+                if gi == 1:
+                    nxt.append(it)
+                elif gi < it[0]:
+                    stack.append((gi, it[1], True))
+                    stack.append((it[0] // gi, it[1], True))
+                else:
+                    survivors.append(it)
+            active = nxt
+            if active:
+                # Drop finished components from the packed modulus.
+                mod = 1
+                for it in active:
+                    mod = mod // gcd(mod, it[0]) * it[0]
+                a %= mod
+        survivors += active
+    return survivors
+
+
+def solve_pool(pool, stack):
+    """Split every composite in pool, pushing the two halves of each split
+    onto stack for classification: early rho screening, one packed p-1
+    pass over the survivors, then the long rho stages."""
+    pool.sort(key=lambda t: -t[0].bit_length())
+    remaining = rho_stages(pool, PRE_STAGES, stack)
+    if remaining:
+        remaining = pm1_stage(remaining, stack)
+    rho_stages(remaining, POST_STAGES, stack)
 
 
 def factor_all(nums):
